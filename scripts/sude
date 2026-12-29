@@ -1,0 +1,9 @@
+#!/system/bin/sh
+K=${EXPRMGR_TMP:-/data/local/tmp/exprmgr}/bundle/ksud
+if [ "${1:-}" = "-c" ]; then
+    shift
+    [ "$#" -ge 1 ] || exit 2
+    printf '%s\n' "$1" | "$K" debug su
+    exit $?
+fi
+printf '%s\n' "$*" | "$K" debug su

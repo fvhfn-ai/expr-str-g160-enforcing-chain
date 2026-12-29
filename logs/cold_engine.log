@@ -1,0 +1,64 @@
+stage0: cpu=5 raw=3 trigger=4 synth=5 tracing=6 xko=-1 ev=270/269
+  writes: tracing_on=1 en_kmalloc=25 en_kcache=34
+stage1: cred/tsec leak
+  read(raw_fd) -> -1 errno=11
+  drain: bytes=4096 recs=5 ev=5 kn=5
+  slide=0x1062000000 (cs=0xffffffd0e223ba7c align=1)
+  attempt 0: cred=0xffffff8806123e40 tsec=0xffffff8ac41214e0
+bundle: kopatch pid=28238 slide=0x1062000000
+  perf_event_open(mask=0x7fff) fd=7 errno=0
+  perf_event_open(mask=0x1) fd=8 errno=0
+cred=0xffffff8806123e40 tsec=0xffffff8ac41214e0 tid=28237 cpu=5
+  burner: burn=401 slab=0xffffff896b432000 run=32
+  fill: total=8 slab=0xffffff8aa1c76000 i=8 used=8 slots=(0xffffff8aa1c76700,0xffffff8aa1c76800,0xffffff8aa1c76900)
+  six_step: synth=-1/22 mmap=0 T2=304/0 pre(synth=1 map=1/1) expr=1
+  kopatch ok (patched=1)
+  preloaded /data/local/tmp/exprmgr/out/ko.patched.ko (588449 bytes)
+after cred write: uid=2 euid=2 (off=0x68)
+  closed 0/3 inotify fds
+  burner: burn=45 slab=0xffffff8a1fe0c000 run=32
+  fill: total=8 slab=0xffffff80304fe000 i=8 used=8 slots=(0xffffff80304fe700,0xffffff80304fe800,0xffffff80304fe900)
+  six_step: synth=-1/22 mmap=0 T2=304/0 pre(synth=1 map=1/1) expr=1
+    avc72 ptr=0xffffff80309bd5e8 low=0xb6c90
+enf flip #1 node=0xffffff80309bd5e8 round=0 probe_errno=1
+    avc72 ptr=0xffffff80309bdf30 low=0xb72c0
+    avc72 ptr=0xffffff80309bdcf0 low=0xb6c90
+enf flip #2 node=0xffffff80309bdcf0 round=1 probe_errno=13
+    avc72 ptr=0xffffff80309bd6c0 low=0xb72c0
+enf probe PASS round=2 r=-1 errno=8 flips=2 waits=0
+  quiesce: rm_enable 0.34 ms
+  quiesce: reg_disable 0.05 ms
+  quiesce: fault 0.25 ms
+  quiesce: finish 7.31 ms
+enf init_module attempt=0 r=0 errno=0 len=588449
+enf post-load: uid=2 euid=2 ctx=u:r:ksu:s0 loaded=1
+enf launcher pid=28240
+enf ksud stager pid=28241
+/proc/modules len=4030 has_mini=0 has_kernelsu=1
+enforce=1  closed 0/3 inotify fds
+  cleanup: rm_enable 0.00 ms
+  cleanup: rm T2 'b' -> 30 errno=0
+  cleanup: rm T2 'a' -> 30 errno=0
+  cleanup: rm_T2 10.30 ms
+  cleanup: rm T1 -> 305 errno=0
+  cleanup: rm T1 -> 305 errno=0
+  cleanup: rm_T1 4.11 ms
+  cleanup: disable_seq 0.00 ms
+  cleanup: trigger file len=109 hist_left=0
+  cleanup: enable kmalloc=0 kcache=0 rss=0
+  cleanup: tail 0.07 ms
+  [t] start              +   0.000 ms  (total    0.000 ms)
+  [t] stage0             +   2.862 ms  (total    2.862 ms)
+  [t] stage1             +   0.013 ms  (total    2.876 ms)
+  [t] perf_open          +   1.069 ms  (total    3.945 ms)
+  [t] r1_groom           +   6.275 ms  (total   10.220 ms)
+  [t] r1_six             +   3.312 ms  (total   13.532 ms)
+  [t] kopatch            +  10.285 ms  (total   23.817 ms)
+  [t] r1_cred_write      +   1.197 ms  (total   25.013 ms)
+  [t] r2_groom           +   8.925 ms  (total   33.938 ms)
+  [t] r2_six             +   3.938 ms  (total   37.876 ms)
+  [t] enf_avc_start      +   0.000 ms  (total   37.876 ms)
+  [t] enf_avc            +   1.422 ms  (total   39.298 ms)
+  [t] module_loaded      +  88.618 ms  (total  127.917 ms)
+  [t] done               +   1.233 ms  (total  129.150 ms)
+  [t] end                +   0.012 ms  (total  129.162 ms)

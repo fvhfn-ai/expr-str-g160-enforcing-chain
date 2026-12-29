@@ -1,0 +1,20 @@
+[exprmgr] T0_ms=196480
+[exprmgr] nova not running at script start
+[exprmgr] engine-timing pre=40ms wall=160ms
+[exprmgr] engine rc=0 wall=200ms internal=total 129.162 ms enforce=Enforcing
+  slide=0x1062000000 (cs=0xffffffd0e223ba7c align=1)
+bundle: kopatch pid=28238 slide=0x1062000000
+enf flip #1 node=0xffffff80309bd5e8 round=0 probe_errno=1
+enf flip #2 node=0xffffff80309bdcf0 round=1 probe_errno=13
+enf probe PASS round=2 r=-1 errno=8 flips=2 waits=0
+enf init_module attempt=0 r=0 errno=0 len=588449
+enf post-load: uid=2 euid=2 ctx=u:r:ksu:s0 loaded=1
+enf launcher pid=28240
+enf ksud stager pid=28241
+/proc/modules len=4030 has_mini=0 has_kernelsu=1
+enforce=1  closed 0/3 inotify fds
+[exprmgr] comp=com.sukisu.nova/.ui.mskzfsgecnvActivityAliasDefault
+[exprmgr] engine-launch: cmd_done_wall=270ms pid_up_wall=270ms done f=10 s=1 p=57
+[exprmgr] kfd-verify (launcher) wall=270ms rc=0 : already has ksu fd 5 pid=28261
+[exprmgr] takeover pid_up_wall=270ms kfd_verified_wall=270ms
+[exprmgr] post-setup started bg pid=28311
