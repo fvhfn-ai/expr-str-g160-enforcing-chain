@@ -36,6 +36,7 @@
 | `scripts/sude` | `ksud debug su` 包装器（root shell，供 dmesg/kfd 验证用） |
 | `logs/cold_run.log` | 真冷启动成功运行日志（脚本侧） |
 | `logs/cold_engine.log` | 同次运行的引擎完整日志（阶段计时、AVC 翻转、清理） |
+| `logs/cold_20261230_engine.log` | 2026-12-30 AVC 阈值竞态修复验证的引擎完整日志 |
 | `LICENSE` | MIT |
 
 ## 利用链概览
@@ -152,6 +153,24 @@ RISH_APPLICATION_ID=cc.ccc.app ./rish -c 'sh /data/local/tmp/exprmgr/run_enf_col
 
 说明：跳过 `track_throne` 后内核 KSU 不再打印 `Crowning manager`，管理器接管以
 Nova 进程自带 `[ksu_driver]` fd 5 为准。原始备份 `manager.ko.orig` 可随时回退。
+
+## 2026-12-30 更新：AVC 缓存回收竞态修复与自适应管理器
+
+- **竞态修复（冷启动可靠性）**：新启动后 SELinux AVC 缓存接近 512 条阈值，翻转的
+  `(shell,shell,system:module_load)` 节点可能在 ~12 ms 的 `trace_quiesce` 窗口内被
+  `avc_reclaim_node()` 回收；随后真实 `init_module` 在 kmem trace 关闭时重新分配并缓存
+  denied 节点，重试循环拿不到新节点地址（400 轮 errno=13）。引擎现在先翻转 selinuxfs
+  权限节点，把 `/sys/fs/selinux/avc/cache_threshold` 临时抬到 4096 再翻转模块加载节点，
+  加载完成后恢复 512（引擎 + root 后处理各一次）。2026-12-30 01:09 干净冷启动（关闭
+  跳转管理器）验证：引擎 **153.6 ms / 墙钟 200 ms**、flips=2、`avcthresh 512 -> 4096`
+  与 `restore 512`、`init_module r=0`、`ctx=u:r:ksu:s0`、`cleanup hist_left=0`、
+  `enforce=On`，日志见 `logs/cold_20261230_engine.log`。
+- **自适应 KSU 管理器（可选参数）**：`--mgr-pkg`、`--mgr-comp`、`--mgr-uid`、
+  `--no-launch`。当 KO 精确匹配 Nova 35207 的 587968 字节构建时引擎内联三处 fast
+  patch（uid 取所选管理器）；其他管理器 KO 走 stock + kopatch + `track_throne`。
+  `syms.txt` 为精简并集表，若存在 `syms.full.txt` 且 kopatch 报缺失符号则自动用全量表
+  重试。旧版 `scripts/run_enf_cold.sh` 保持兼容（默认仍是 Nova 包名/组件与预补丁 KO）。
+- `trace_quiesce` 增加分段计时日志（`rm_enable 3.8 ms`、`finish 6.3 ms`）。
 
 ## 声明与致谢
 

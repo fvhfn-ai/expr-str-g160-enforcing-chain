@@ -37,6 +37,7 @@ manager Nova with its `[ksu_driver]` fd 5.
 | `scripts/sude` | `ksud debug su` wrapper for root checks (dmesg / kfd verification) |
 | `logs/cold_run.log` | Successful cold-boot script log |
 | `logs/cold_engine.log` | Engine log from the same run (phase marks, AVC flips, cleanup) |
+| `logs/cold_20261230_engine.log` | Engine log of the 2026-12-30 AVC-threshold race-fix verification |
 | `LICENSE` | MIT |
 
 ## Chain summary
@@ -167,6 +168,32 @@ launcher already verified Nova's pid and `[ksu_driver]` fd), logs
 Note: with `track_throne` skipped, KernelSU no longer logs `Crowning manager`;
 takeover is confirmed by Nova's `[ksu_driver]` fd 5. The original
 `manager.ko.orig` can be restored at any time.
+
+## 2026-12-30 update: AVC cache reclaim race fix & adaptive manager support
+
+- **Race fix (cold-boot reliability)**: on a fresh boot SELinux's AVC cache sits
+  near its 512-entry threshold. The flipped `(shell,shell,system:module_load)`
+  node could be reclaimed by `avc_reclaim_node()` during the ~12 ms
+  `trace_quiesce` window; the real `init_module` then allocated and cached a
+  fresh denied node while kmem tracing was off, so the retry loop could not
+  leak/flip it (errno=13 for 400 rounds). The engine now flips the selinuxfs
+  permission node and raises `/sys/fs/selinux/avc/cache_threshold` to 4096
+  before flipping the module-load nodes, then restores 512 after the load
+  (engine + root post-step). Verified on a clean boot 2026-12-30 01:09 with
+  manager launch disabled: engine **153.6 ms / wall 200 ms**, flips=2,
+  `avcthresh 512 -> 4096` / `restore 512`, `init_module r=0`, `ctx=u:r:ksu:s0`,
+  `cleanup hist_left=0`, `enforce=On` — see
+  `logs/cold_20261230_engine.log`.
+- **Adaptive KSU manager (optional flags)**: `--mgr-pkg`, `--mgr-comp`,
+  `--mgr-uid`, `--no-launch`. The engine applies the three fast patches itself
+  when the KO is the exact Nova 35207 587968-byte build (with the selected
+  manager's uid); any other manager KO runs stock through kopatch +
+  `track_throne`. `syms.txt` is a compact union table; if `syms.full.txt`
+  exists and kopatch reports missing symbols the engine retries with the full
+  table. The legacy `scripts/run_enf_cold.sh` remains compatible (defaults are
+  the original Nova package/component and its pre-patched KO).
+- `trace_quiesce` sub-step timings are logged (`rm_enable 3.8 ms`,
+  `finish 6.3 ms`).
 
 ## Disclaimer & credits
 

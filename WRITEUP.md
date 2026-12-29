@@ -151,3 +151,31 @@ quiesce costs.
   re-triggers the heap overflow in an uncontrolled neighbour (delayed panic).
 - After cleanup, verify: `rss_stat/trigger` is 109 B with `hist_left=0`,
   kmalloc/kcache/rss enable are 0, `tracing_on=0`, `kprobe_events` empty.
+
+
+## 2026-12-30 update: AVC cache reclaim race and adaptive manager support
+
+On a fresh boot the SELinux AVC cache is nearly full (about 505/512 entries
+at boot). `avc_alloc_node()` calls `avc_reclaim_node()` once
+`active_nodes > cache_threshold`, which can evict the freshly flipped
+`(shell, shell, system:module_load)` node during the ~12 ms `trace_quiesce`
+window before the real `init_module`. The real call then misses the cache,
+allocates and caches a new denied node while kmem tracepoints are disabled,
+so the errno-state-machine retry cannot leak and flip it: the run fails with
+`EACCES` (engine rc=64) after 400 wait rounds.
+
+Fix: before flipping the module-load nodes, use the same 24-byte writer to
+flip the `(shell, selinuxfs, file:write)` and `(shell, security,
+SECURITY:setsecparam)` nodes, open `/sys/fs/selinux/avc/cache_threshold` and
+write `4096` (best effort; about 1 ms). After `init_module` succeeds the
+engine restores `512` (and the root post-step restores it again as a
+fallback). Verified clean-boot run 2026-12-30 01:09: engine internal
+153.6 ms, wall 200 ms, flips=2, `init_module r=0`, cleanup `hist_left=0`,
+`enforce=1` throughout (`logs/cold_20261230_engine.log`).
+
+The engine also accepts `--mgr-pkg`, `--mgr-comp`, `--mgr-uid` and
+`--no-launch`: the Nova 35207 fast patch is applied in-engine only when the
+587968-byte KO matches its byte assertions, other manager KOs load stock via
+`track_throne`, a compact union `syms.txt` falls back to `syms.full.txt`
+when symbols are missing, and the C launcher targets the requested
+manager package/component. Defaults preserve `scripts/run_enf_cold.sh`.

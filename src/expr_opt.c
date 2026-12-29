@@ -72,6 +72,16 @@ static const char *g_out_dir;
 static char g_ksud_buf[512];
 static char g_ko_path[512];
 static pid_t g_kopatch_pid = -1;
+static const char *g_mgr_pkg = "com.sukisu.nova";
+static const char *g_mgr_comp = "com.sukisu.nova/.ui.mskzfsgecnvActivityAliasDefault";
+static int g_mgr_uid;
+static int g_fastpatched;
+static int g_no_launch;
+static int g_avc_thresh_raised;
+static char g_kopatch_ko_in[512];
+static char g_kopatch_syms[512];
+static char g_kopatch_rel[128];
+static char g_kopatch_slide[32];
 static int g_fake_sid;
 static int g_enfroute;
 static int g_kprobe;
@@ -1431,13 +1441,19 @@ static void trace_quiesce(void)
 	const char *d1 = "!disable_event:kmem:kmalloc";
 	const char *d2 = "!disable_event:kmem:kmem_cache_alloc";
 	write(trigger_fd, d1, strlen(d1));
+	t = now_ms(); double tq1 = t - t0; t0 = t;
 	write(trigger_fd, d2, strlen(d2));
+	t = now_ms(); double tq2 = t - t0; t0 = t;
 	write_enable_zero(TR "/events/kmem/kmalloc/enable");
+	t = now_ms(); double tq3 = t - t0; t0 = t;
 	write_enable_zero(TR "/events/kmem/kmem_cache_alloc/enable");
+	t = now_ms(); double tq4 = t - t0; t0 = t;
 	if (tracing_fd >= 0)
 		write(tracing_fd, "0", 1);
+	t = now_ms(); double tq5 = t - t0;
 	g_quiesced = 1;
-	logf("  quiesce: finish %.2f ms\n", now_ms() - t0);
+	logf("  quiesce: finish %.2f ms (rmd=%.2f/%.2f en0=%.2f/%.2f ton=%.2f)\n",
+	     (tq1 + tq2 + tq3 + tq4 + tq5) + 0.0, tq1, tq2, tq3, tq4, tq5);
 }
 static void trace_reenable(void)
 {
@@ -1814,9 +1830,112 @@ static int meta_value(const char *bundle, const char *key, char *out, size_t n)
 	return -1;
 }
 
+static uint32_t get_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+/* Fast patch for the Nova 35207 manager.ko (587968 B) late-load path:
+ *  - .text+0x10b4c: mov x0,x22 -> b 0x10bfc (skip backup_sepolicy dup)
+ *  - .init.text+0x19c: bl track_throne -> nop, and disable its CALL26 reloc
+ *  - .data+0xe0: ksu_manager_appid -1 -> manager uid
+ * Returns 1 when a patched copy was written to out_dir/manager.fast.ko. */
+static int fastpatch_ko(const char *bundle, const char *out_dir,
+			char *outp, size_t on)
+{
+	if (g_mgr_uid <= 0 || strcmp(g_mgr_pkg, "com.sukisu.nova") != 0)
+		return 0;
+	char path[512];
+	snprintf(path, sizeof path, "%s/manager.ko", bundle);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return 0;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || st.st_size != 587968) {
+		close(fd);
+		return 0;
+	}
+	size_t len = 587968;
+	uint8_t *d = malloc(len);
+	if (!d) {
+		close(fd);
+		return 0;
+	}
+	size_t off = 0;
+	while (off < len) {
+		ssize_t n = read(fd, d + off, len - off);
+		if (n <= 0)
+			break;
+		off += (size_t)n;
+	}
+	close(fd);
+	if (off != len)
+		goto no;
+	const size_t o1 = 0x7000 + 0x10b4c;
+	const size_t o2 = 0x22368 + 0x19c;
+	const size_t rbase = 0x44d68, rsize = 0x2eb0;
+	const size_t o3 = 0x400b0 + 0xe0;
+	if (get_le32(d + o1) != 0xaa1603e0)
+		goto no;
+	if (get_le32(d + o2) != 0x94000000)
+		goto no;
+	if (get_le32(d + o3) != 0xffffffff)
+		goto no;
+	int found = 0;
+	size_t rent = 0;
+	for (size_t i = 0; i < rsize; i += 24) {
+		uint64_t ro = 0, ri = 0;
+		memcpy(&ro, d + rbase + i, 8);
+		memcpy(&ri, d + rbase + i + 8, 8);
+		if (ro == 0x19c) {
+			if ((ri & 0xffffffffULL) != 283 ||
+			    (ri >> 32) != 2048)
+				goto no;
+			rent = rbase + i;
+			found++;
+		}
+	}
+	if (found != 1)
+		goto no;
+	put_le32(d + o1, 0x1400002c);
+	put_le32(d + o2, 0xd503201f);
+	memset(d + rent + 8, 0, 16); /* r_info = R_AARCH64_NONE, r_addend = 0 */
+	put_le32(d + o3, (uint32_t)g_mgr_uid);
+	snprintf(outp, on, "%s/manager.fast.ko", out_dir);
+	fd = open(outp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
+		goto no;
+	off = 0;
+	while (off < len) {
+		ssize_t n = write(fd, d + off, len - off);
+		if (n <= 0)
+			break;
+		off += (size_t)n;
+	}
+	close(fd);
+	if (off != len) {
+		unlink(outp);
+		goto no;
+	}
+	free(d);
+	g_fastpatched = 1;
+	return 1;
+no:
+	free(d);
+	return 0;
+}
+
 static int start_kopatch(void)
 {
-	char ko_in[512], syms[512], kop[512], logp[512], rel[128], slide_str[32];
+	char ko_in[512], ko_use[512], syms[512], kop[512], logp[512], rel[128], slide_str[32];
 	if (meta_value(g_bundle_dir, "RELEASE", rel, sizeof rel) != 0) {
 		logf("  bundle meta RELEASE missing\n");
 		return -1;
@@ -1833,10 +1952,21 @@ static int start_kopatch(void)
 	if (!g_out_dir)
 		g_out_dir = "/data/local/tmp/exprmgr/out";
 	(void)mkdir(g_out_dir, 0700);
+	int fp = fastpatch_ko(g_bundle_dir, g_out_dir, ko_use, sizeof ko_use);
+	if (fp < 0)
+		return -1;
+	if (!fp)
+		snprintf(ko_use, sizeof ko_use, "%s", ko_in);
+	logf("bundle: fastpatch=%d uid=%d ko=%s\n", fp, g_mgr_uid,
+	     fp ? "manager.fast.ko" : "manager.ko");
+	snprintf(g_kopatch_ko_in, sizeof g_kopatch_ko_in, "%s", ko_use);
+	snprintf(g_kopatch_syms, sizeof g_kopatch_syms, "%s", syms);
+	snprintf(g_kopatch_rel, sizeof g_kopatch_rel, "%s", rel);
 	snprintf(g_ko_path, sizeof g_ko_path, "%s/ko.patched.ko", g_out_dir);
 	snprintf(logp, sizeof logp, "%s/kopatch.log", g_out_dir);
 	snprintf(slide_str, sizeof slide_str, "0x%llx",
 		 (unsigned long long)g_slide);
+	snprintf(g_kopatch_slide, sizeof g_kopatch_slide, "%s", slide_str);
 	pid_t pid = fork();
 	if (pid < 0) {
 		logf("  bundle fork failed errno=%d\n", errno);
@@ -1859,7 +1989,7 @@ static int start_kopatch(void)
 		setenv("PATH", "/system/bin:/system/xbin:/system_ext/bin", 1);
 		setenv("KO_PATCH_TRACK", "0", 1);
 		setenv("KO_PATCH_SKIP_HB", "1", 1);
-		char *av[] = { kop, ko_in, g_ko_path, syms, slide_str, rel,
+		char *av[] = { kop, ko_use, g_ko_path, syms, slide_str, rel,
 			       (char *)"--no-verify", (char *)"--no-track",
 			       (char *)"--flavor", (char *)"ksu", NULL };
 		execv(kop, av);
@@ -1871,6 +2001,46 @@ static int start_kopatch(void)
 	return 0;
 }
 
+static int kopatch_log_ok(char *buf, size_t n)
+{
+	char lp[512];
+	snprintf(lp, sizeof lp, "%s/kopatch.log", g_out_dir);
+	int m = read_file(lp, buf, (int)n);
+	return m > 0 && strstr(buf, "PATCHED=") && strstr(buf, "MISSING=0");
+}
+static int kopatch_run_sync(const char *syms, const char *tag)
+{
+	char kop[512], logp[512];
+	snprintf(kop, sizeof kop, "%s/kopatch", g_bundle_dir);
+	snprintf(logp, sizeof logp, "%s/kopatch.log", g_out_dir);
+	pid_t pid = fork();
+	if (pid < 0)
+		return -1;
+	if (pid == 0) {
+		widen_affinity();
+		int fd = open(logp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+		if (fd >= 0) {
+			dup2(fd, STDOUT_FILENO);
+			dup2(fd, STDERR_FILENO);
+			if (fd > 2)
+				close(fd);
+		}
+		setenv("PATH", "/system/bin:/system/xbin:/system_ext/bin", 1);
+		setenv("KO_PATCH_TRACK", "0", 1);
+		setenv("KO_PATCH_SKIP_HB", "1", 1);
+		char *av[] = { kop, g_kopatch_ko_in, g_ko_path, (char *)syms,
+			       g_kopatch_slide, g_kopatch_rel, NULL };
+		execv(kop, av);
+		_exit(127);
+	}
+	int st = 0;
+	while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+	int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+	char buf[4096];
+	int ok = kopatch_log_ok(buf, sizeof buf);
+	logf("  kopatch %s syms=%s rc=%d patched=%d\n", tag, syms, rc, ok);
+	return ok ? 0 : -1;
+}
 static int finish_kopatch(void)
 {
 	if (g_kopatch_pid <= 0)
@@ -1879,17 +2049,23 @@ static int finish_kopatch(void)
 	pid_t r = waitpid(g_kopatch_pid, &st, 0);
 	g_kopatch_pid = -1;
 	int rc = (r > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : -1;
-	if (rc != 0) {
-		logf("  kopatch FAIL rc=%d status=%d\n", rc, st);
-		return -1;
+	char buf[4096];
+	int ok = kopatch_log_ok(buf, sizeof buf);
+	if (rc == 0 && ok) {
+		logf("  kopatch ok (patched=%d)\n", ok);
+		return 0;
 	}
-	char lp[512], buf[4096];
-	snprintf(lp, sizeof lp, "%s/kopatch.log", g_out_dir);
-	int n = read_file(lp, buf, sizeof buf);
-	int patched = n > 0 && strstr(buf, "PATCHED=") &&
-		      strstr(buf, "MISSING=0");
-	logf("  kopatch ok (patched=%d)\n", patched);
-	return patched ? 0 : -1;
+	logf("  kopatch compact failed rc=%d patched=%d\n", rc, ok);
+	if (g_bundle_dir) {
+		char full[512];
+		snprintf(full, sizeof full, "%s/syms.full.txt", g_bundle_dir);
+		if (access(full, R_OK) == 0 &&
+		    strcmp(full, g_kopatch_syms) != 0) {
+			unlink(g_ko_path);
+			return kopatch_run_sync(full, "full");
+		}
+	}
+	return -1;
 }
 
 /* Load the patched manager LKM.  Memory image path uses init_module() so the
@@ -1974,7 +2150,7 @@ static pid_t enf_scan_nova(void)
 	if (!d)
 		return -1;
 	pid_t exact = -1, sub = -1;
-	const char *pkg = "com.sukisu.nova";
+	const char *pkg = g_mgr_pkg;
 	size_t plen = strlen(pkg);
 	struct dirent *de;
 	while ((de = readdir(d))) {
@@ -2062,12 +2238,13 @@ static void enf_write_file(const char *path, const char *s)
 }
 static int enf_launcher_child(const char *out)
 {
-	const char *COMP = "com.sukisu.nova/.ui.mskzfsgecnvActivityAliasDefault";
+	const char *COMP = g_mgr_comp;
+	const char *pkg = g_mgr_pkg;
 	char path[512], line[256];
 	double t0 = now_ms();
 	pid_t old = enf_scan_nova();
 	if (old > 0) {
-		char *av[] = { "cmd", "activity", "force-stop", "com.sukisu.nova", NULL };
+		char *av[] = { "cmd", "activity", "force-stop", (char *)pkg, NULL };
 		enf_run_cmd(av);
 		for (int i = 0; i < 300; i++) {
 			if (enf_scan_nova() <= 0)
@@ -2085,8 +2262,13 @@ static int enf_launcher_child(const char *out)
 			if (fd > 2)
 				close(fd);
 		}
-		execl("/system/bin/cmd", "cmd", "activity", "start-activity", "-n", COMP,
-		      (char *)NULL);
+		if (COMP && COMP[0]) {
+			execl("/system/bin/cmd", "cmd", "activity", "start-activity",
+			      "-n", COMP, (char *)NULL);
+		} else {
+			execl("/system/bin/monkey", "monkey", "-p", pkg, "-c",
+			      "android.intent.category.LAUNCHER", "1", (char *)NULL);
+		}
 		_exit(127);
 	}
 	double t2 = now_ms();
@@ -2176,6 +2358,97 @@ static int enf_probe_tiny(uint64_t *nodes, int max, int *nnew, int *err_out)
 	return (int)r;
 }
 
+/* Raise /sys/fs/selinux/avc/cache_threshold before the module load.  On a
+ * fresh boot the AVC cache sits near its 512-entry threshold, so each new
+ * avc_node allocation triggers avc_reclaim_node(), which can evict the
+ * just-flipped (shell,shell,system:module_load) node during the quiesce
+ * window; the following init_module then allocates and caches a fresh denied
+ * node while kmem tracing is off, so the retry loop cannot find it.  The
+ * selinuxfs write needs its own FILE write and SECURITY__SETSECPARAM AVC
+ * nodes; flip them the same way as the module-load nodes.  Best effort: if
+ * the write cannot be made to work, fall back to the normal flow. */
+static int enf_flip_new_nodes(writer_t *w, const uint64_t regs_flip[15])
+{
+	int flipped = 0;
+	for (int i = g_kn - 1; i >= 0; i--) {
+		struct krec *k = &g_k[i];
+		if (k->ev == g_ev_kcache && k->req == 72 &&
+		    (k->cs & 0x1FFFFFULL) == CS_AVC_NEW) {
+			int offx = 0;
+			if (write_one_target(w, k->ptr + 12, regs_flip, &offx) == 0)
+				flipped++;
+		}
+	}
+	return flipped;
+}
+static int enf_avc_thresh_open(writer_t *w, const uint64_t regs_flip[15])
+{
+	const char *path = "/sys/fs/selinux/avc/cache_threshold";
+	for (int round = 0; round < 16; round++) {
+		drain();
+		errno = 0;
+		int fd = open(path, O_WRONLY | O_CLOEXEC);
+		int e = errno;
+		drain();
+		if (fd >= 0)
+			return fd;
+		int flipped = enf_flip_new_nodes(w, regs_flip);
+		logf("  avcthresh open round=%d errno=%d flip=%d\n", round, e, flipped);
+		if (!flipped) {
+			usleep(200);
+			if (round >= 3)
+				break;
+		}
+	}
+	return -1;
+}
+static int enf_avc_thresh_write(int fd, const char *val, writer_t *w,
+				const uint64_t regs_flip[15])
+{
+	size_t len = strlen(val);
+	for (int round = 0; round < 16; round++) {
+		drain();
+		errno = 0;
+		ssize_t r = write(fd, val, len);
+		int e = errno;
+		drain();
+		if (r == (ssize_t)len)
+			return 0;
+		int flipped = enf_flip_new_nodes(w, regs_flip);
+		logf("  avcthresh write round=%d r=%zd errno=%d flip=%d\n",
+		     round, r, e, flipped);
+		if (!flipped) {
+			usleep(200);
+			if (round >= 3)
+				break;
+		}
+	}
+	return -1;
+}
+static void enf_raise_avc_threshold(writer_t *w, const uint64_t regs_flip[15])
+{
+	char b[32];
+	memset(b, 0, sizeof b);
+	int n = read_file("/sys/fs/selinux/avc/cache_threshold", b, sizeof b - 1);
+	int cur = n > 0 ? atoi(b) : -1;
+	if (cur >= 4096) {
+		logf("  avcthresh already %d\n", cur);
+		return;
+	}
+	int fd = enf_avc_thresh_open(w, regs_flip);
+	if (fd < 0) {
+		logf("  avcthresh open failed; continue without raising (cur=%d)\n", cur);
+		return;
+	}
+	if (enf_avc_thresh_write(fd, "4096", w, regs_flip) == 0) {
+		g_avc_thresh_raised = 1;
+		logf("  avcthresh raised %d -> 4096\n", cur);
+	} else {
+		logf("  avcthresh write failed; continue (cur=%d)\n", cur);
+	}
+	close(fd);
+}
+
 static int enf_avc_ensure(writer_t *w, const uint64_t regs_flip[15])
 {
 	int flips = 0, waits = 0;
@@ -2234,6 +2507,10 @@ int main(int argc, char **argv)
 			snprintf(g_ksu_params, sizeof g_ksu_params, "%s", argv[++i]);
 		}
 		else if (!strcmp(argv[i], "--ksud") && i + 1 < argc) g_ksud_path = argv[++i];
+		else if (!strcmp(argv[i], "--mgr-pkg") && i + 1 < argc) g_mgr_pkg = argv[++i];
+		else if (!strcmp(argv[i], "--mgr-comp") && i + 1 < argc) g_mgr_comp = argv[++i];
+		else if (!strcmp(argv[i], "--mgr-uid") && i + 1 < argc) g_mgr_uid = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--no-launch")) g_no_launch = 1;
 		else if (!strcmp(argv[i], "--gate") && i + 1 < argc) gate_path = argv[++i];
 	}
 	if (g_bundle_dir && !g_ksud_path) {
@@ -2525,6 +2802,8 @@ int main(int argc, char **argv)
 			goto route_done;
 		}
 		mark("enf_avc_start");
+		enf_raise_avc_threshold(&w1, regs_flip);
+		mark("enf_thresh");
 		if (enf_avc_ensure(&w1, regs_flip) != 0) {
 			rc = 63;
 			goto route_done;
@@ -2576,13 +2855,29 @@ int main(int argc, char **argv)
 		}
 		if (loaded == 1) {
 			(void)setresuid(0, 0, 0);
+			if (g_avc_thresh_raised) {
+				int tfd = open("/sys/fs/selinux/avc/cache_threshold",
+					       O_WRONLY | O_CLOEXEC);
+				if (tfd >= 0) {
+					errno = 0;
+					ssize_t tr = write(tfd, "512", 3);
+					logf("  avcthresh restore 512 r=%zd errno=%d\n", tr, errno);
+					close(tfd);
+				} else {
+					logf("  avcthresh restore open fail errno=%d\n", errno);
+				}
+			}
 			/* Launch the manager as early as possible; the child runs
 			 * concurrently with the rest of the engine teardown. */
-			pid_t lp = enf_spawn_launcher();
-			if (lp < 0)
-				logf("enf launcher fork failed errno=%d\n", errno);
-			else
-				logf("enf launcher pid=%d\n", (int)lp);
+			if (g_no_launch) {
+				logf("enf launcher skipped (--no-launch)\n");
+			} else {
+				pid_t lp = enf_spawn_launcher();
+				if (lp < 0)
+					logf("enf launcher fork failed errno=%d\n", errno);
+				else
+					logf("enf launcher pid=%d\n", (int)lp);
+			}
 			if (g_ksud_path) {
 				/* 7 MB ksud copy + label takes ~14 ms; do it in a
 				 * child so the engine itself can exit right away
